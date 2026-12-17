@@ -2,6 +2,7 @@
 import csv
 import hashlib
 import json
+import re
 from io import StringIO
 from pathlib import Path
 from contextlib import closing
@@ -138,6 +139,82 @@ def extract(path):
     if not sections:
         return 'error', 'Уншигдах агуулга олдсонгүй.', []
     return ('partial' if warnings else 'ready'), '\n'.join(dict.fromkeys(warnings)), sections
+
+
+_PARAGRAPH = re.compile(r'(.+) · догол мөр (\d+)$')
+_COMPARISON = re.compile(r'(давуу тал|сул тал)(?:ууд)?|advantages?|disadvantages?|pros|cons', re.I)
+
+
+def comparison_heading(text):
+    return bool(_COMPARISON.fullmatch(text.strip().rstrip(':').strip()))
+
+
+def _subject_at(sections, i, current):
+    if i + 1 >= len(sections):
+        return False
+    label, text = sections[i]
+    following, subtitle = sections[i + 1]
+    if (not _PARAGRAPH.fullmatch(label) or not _PARAGRAPH.fullmatch(following)
+            or not comparison_heading(subtitle) or comparison_heading(text)):
+        return False
+    # A short last bullet is not a new subject before the opposing subsection.
+    if current and re.match(r'(сул|disadvantage|cons)', subtitle, re.I):
+        return False
+    return len(text) <= 100 and not text.endswith(('.', '!', '?'))
+
+
+def search_sections(sections):
+    """Build bounded Word passages from either cached or freshly extracted paragraphs.
+
+    Keep the stored location/text pairs intact for the viewer and for old uploads.
+    A short title followed by a comparison heading starts a new subject even
+    when both paragraphs have the Normal style. Tables interrupt a run.
+    """
+    subject = ''
+    i = 0
+    while i < len(sections):
+        label, text = sections[i]
+        match = _PARAGRAPH.fullmatch(label)
+        if not match:
+            subject = ''
+            yield label, '', text
+            i += 1
+            continue
+        heading, number = match.groups()
+        if _subject_at(sections, i, subject):
+            subject = text
+            i += 1
+            continue
+        if not comparison_heading(text):
+            subject = ''
+            context = heading if heading not in ('Word баримт', text) else ''
+            yield label, context[:200], text
+            i += 1
+            continue
+
+        if not subject and heading not in ('Word баримт', text):
+            subject = heading[:100]
+        context = ' · '.join(filter(None, (subject, text)))
+        start = number
+        end = number
+        body = []
+        size = 0
+        i += 1
+        while i < len(sections):
+            location, paragraph = sections[i]
+            item = _PARAGRAPH.fullmatch(location)
+            if not item or item[1] != heading or comparison_heading(paragraph):
+                break
+            if _subject_at(sections, i, subject):
+                break
+            if body and size + len(paragraph) > 1350:
+                yield f'{context} · догол мөр {start}–{end}', context, '\n'.join(body)
+                start, body, size = item[2], [], 0
+            body.append(paragraph)
+            size += len(paragraph) + 1
+            end = item[2]
+            i += 1
+        yield f'{context} · догол мөр {start}–{end}', context, '\n'.join(body) or text
 
 
 def invalidate(conn, document_id, stored):

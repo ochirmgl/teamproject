@@ -44,17 +44,15 @@ ENGLISH_FOLLOW_UP_STOPWORDS = {
     "tell", "that", "the", "then", "there", "these", "this", "those", "to",
     "us", "was", "were", "what", "why", "would", "you", "when", "which",
 }
-ENGLISH_FOLLOW_UP_REFERENCE = re.compile(
-    r"\b(that|this|it|its|they|their|those|them|the above|previous answer|earlier answer)\b",
-    re.IGNORECASE,
-)
-FOLLOW_UP_PHRASES = (
-    "based on that", "according to that", "what about", "how about",
-    "okay then", "so then", "and then", "tell me more", "explain more",
-    "тэр талаар", "тэр мэдээлэл", "тэрний", "түүнийг", "түүний", "тэдгээр",
-    "энэ талаар", "энэ нь", "энэ гэрээ", "энэ журам", "үүн дээр", "үүнээс",
-    "дээрх", "өмнөх хариулт", "тэгвэл", "тэгээд", "цааш нь", "дэлгэрүүл",
-)
+# A discourse marker ("тэгвэл", "then") alone does not carry a topic.
+FOLLOW_UP_WORDS = {
+    "тэр", "тэрний", "түүний", "түүнийг", "тэдгээр", "дээрх", "өмнөх", "өмнө",
+    "үүнээс", "үүнд", "үүнийг", "үүний", "тэгвэл", "цааш", "дэлгэрүүл",
+    "заалт", "заалтыг", "заалтын", "хэсэг", "хэсгийг", "хариулт", "хариултыг",
+    "тайлбарлаж", "тайлбарлана", "тодруул", "надад", "дахиад", "илүү",
+    "that", "this", "those", "it", "its", "they", "their", "them", "above",
+    "previous", "earlier", "clause", "section", "answer", "mean", "more", "elaborate",
+}
 QUERY_STOPWORDS = {
     "авч", "асуулт", "байгаа", "байна", "баримт", "баримтад", "баримтын",
     "бичсэн", "бол", "болон", "гэсэн", "гэж", "дээр", "дотор", "зүйл",
@@ -72,7 +70,7 @@ QUERY_STOPWORDS = {
     "холбоотой", "холбогдолтой", "холбогдох", "холбогдсон", "бүх", "бүгд",
     "бүгдийг", "файл", "файлаас", "файлууд", "файлуудаас", "файлуудад",
     "файлын", "баримтаас", "баримтууд", "баримтуудаас", "баримтуудад",
-    "өгөөч", "хэлээч", "хэлнэ", "жагсаа", "жагсаалт", "мэдээллүүд",
+    "гаргаж", "гаргаад", "тэгвэл", "надад", "өг", "өгөөч", "хэлээч", "хэлнэ", "жагсаа", "жагсаалт", "мэдээллүүд",
     "мэдээллүүдийг", "related", "regarding", "all", "every", "everything",
     "give", "list", "info", "file", "files",
 }
@@ -97,21 +95,10 @@ def _needs_mongolian_search_rewrite(question: str) -> bool:
 
 
 def _needs_conversation_context(question: str) -> bool:
-    """Added by Ochir: detect follow-ups that depend on an earlier turn."""
-    normalised = " ".join(question.lower().split())
-    if ENGLISH_FOLLOW_UP_REFERENCE.search(normalised):
-        return True
-    if any(phrase in normalised for phrase in FOLLOW_UP_PHRASES):
-        return True
-
-    meaningful_words = [
-        word.lower()
-        for word in WORD_PATTERN.findall(question)
-        if len(word) >= 3
-        and word.lower() not in QUERY_STOPWORDS
-        and word.lower() not in ENGLISH_FOLLOW_UP_STOPWORDS
-    ]
-    return len(meaningful_words) < 3
+    """Carry context only for a reference without an independent search topic."""
+    words = set(WORD_PATTERN.findall(question.casefold()))
+    topics = words - QUERY_STOPWORDS - ENGLISH_FOLLOW_UP_STOPWORDS - FOLLOW_UP_WORDS
+    return not topics and bool(words & FOLLOW_UP_WORDS)
 
 
 _NUMBER_LIST = r"(?:\d+\s*(?:,|ба|болон|and|&|;)\s*)*\d+"
@@ -180,6 +167,11 @@ class DocumentChunk:
     page_label: str
     text: str
     tokens: tuple[str, ...]
+    heading: str = ''
+
+    @property
+    def search_text(self):
+        return f"{self.heading}\n{self.text}" if self.heading else self.text
 
 
 @dataclass(frozen=True)
@@ -320,6 +312,34 @@ def _extract_text_file(path: Path) -> list[tuple[str, str]]:
         raise RAGError(f"Текст файлыг уншиж чадсангүй: {path.name}") from exc
 
 
+_UNIVERSITY = re.compile(r'\b(?:их\s+сургуул\w*|universit(?:y|ies))\b', re.I)
+_AFFILIATION = re.compile(r'[^.!?\n]{0,140}\b(?:их сургууль|university)\s*', re.I)
+_LAND_TERM = re.compile(r'\bгаз(?:ар|р)\w*\b|\bland\b', re.I)
+_LAND_CONTEXT = re.compile(
+    r'\b(?:өмчл|эзэмш|зориулалт|ашиглал|талбай|кадастр|хэмжээ|хуваарил|га\b|'
+    r'үнэлгээ|тариалан|хуулийн|эрхийн|ownership|parcel|hectare)', re.I)
+
+
+def land_topic(question):
+    # Limit disambiguation to a general land request, not a question about government.
+    words = set(WORD_PATTERN.findall(question.casefold())) - QUERY_STOPWORDS - ENGLISH_FOLLOW_UP_STOPWORDS
+    return bool(words) and words <= {'газар', 'газартай', 'газрын', 'land', 'gazar'}
+
+
+def _land_evidence(text):
+    body = re.sub(r'\b(?:засгийн|ажлын|ерөнхий|албан|төлөөлөгчийн)\s+газ(?:ар|р)\w*', '', text, flags=re.I)
+    return bool(_LAND_TERM.search(body) and _LAND_CONTEXT.search(body))
+
+
+def _comparison_sides(text):
+    sides = set()
+    if re.search(r'\b(?:давуу\s+тал\w*|advantages?|pros)\b', text, re.I):
+        sides.add('positive')
+    if re.search(r'\b(?:сул\s+тал\w*|disadvantages?|cons)\b', text, re.I):
+        sides.add('negative')
+    return sides
+
+
 class DocumentRAG:
     """Added by Ochir: local document index plus grounded Gemini answering."""
 
@@ -328,6 +348,7 @@ class DocumentRAG:
         self.chunks: list[DocumentChunk] = []
         self.errors: list[str] = []
         self.document_ids: set[int] = set()
+        self.file_aliases = {}
         self.document_sections: dict[int, list[tuple[str, str]]] = {}
         self.document_metadata: dict[int, dict[str, str]] = {}
         self.semantic_vectors = None
@@ -338,12 +359,15 @@ class DocumentRAG:
             stored_path = str(record["file_path"])
             path = resolve_document_path(self.base_dir, stored_path)
 
+            for name in (title, Path(title).stem, path.name, path.stem):
+                if name.strip():
+                    self.file_aliases.setdefault(name.strip().casefold(), set()).add(document_id)
             if not path.exists():
                 self.errors.append(f"Файл олдсонгүй: {path.name}")
                 continue
 
             try:
-                from processing import extract, process_document
+                from processing import extract, process_document, search_sections
                 database_path = self.base_dir / 'dms_system.db'
                 if database_path.exists():
                     status, warning, sections = process_document(document_id, self.base_dir, path=database_path)
@@ -371,9 +395,11 @@ class DocumentRAG:
                 "file_type": str(record.get("file_type") or path.suffix.lower()),
                 "file_path": stored_path,
             }
-            for page_label, section_text in sections:
-                for chunk_text in _split_text(section_text):
-                    searchable_text = f"{title}\n{path.name}\n{chunk_text}"
+            for page_label, heading, section_text in search_sections(sections):
+                # Only the original body may be quoted. Preserve paragraph breaks.
+                parts = [section_text] if len(section_text) <= 1500 else _split_text(section_text)
+                for chunk_text in parts:
+                    searchable_text = f"{title}\n{path.name}\n{heading}\n{chunk_text}"
                     self.chunks.append(
                         DocumentChunk(
                             document_id=document_id,
@@ -382,13 +408,19 @@ class DocumentRAG:
                             page_label=page_label,
                             text=chunk_text,
                             tokens=_tokenise(searchable_text),
+                            heading=heading,
                         )
                     )
 
+        self.comparison_topics = {
+            word for chunk in self.chunks if ' · ' in chunk.heading
+            for word in WORD_PATTERN.findall(chunk.heading.split(' · ')[0].lower())
+            if len(word) >= 3 and word != 'com'
+        }
         self._document_frequency = Counter()
         try:
             from semantic_search import encode
-            self.semantic_vectors = encode([chunk.text for chunk in self.chunks]) if self.chunks else None
+            self.semantic_vectors = encode([chunk.search_text for chunk in self.chunks]) if self.chunks else None
         except Exception:
             self.errors.append('Утгаар хайх загвар ачаалагдсангүй. Түлхүүр үгийн хайлт ашиглаж байна.')
         for chunk in self.chunks:
@@ -413,16 +445,25 @@ class DocumentRAG:
         selected_document_ids: Iterable[int] | None = None,
         limit: int = 3,
         max_per_document: int | None = None,
+        *,
+        mode: str = "hybrid",
     ) -> list[RetrievedSource]:
+        if mode not in ("keyword", "semantic", "hybrid"):
+            raise ValueError("Unknown retrieval mode")
+        if mode == "semantic" and self.semantic_vectors is None:
+            raise RAGError("Semantic search requires a working local embedding model.")
         if not self.chunks:
             return []
 
         selected = set(int(value) for value in selected_document_ids) if selected_document_ids is not None else set(self.document_ids)
+        selected_names, question = self.named_file(question, selected)
+        if selected_names is not None:
+            selected = set(selected_names)
         if not selected:
             return []
         aliases = {'amralt':'амралт','leave':'амралт','vacation':'амралт',
                    'salary':'цалин','tsalin':'цалин','travel':'томилолт',
-                   'tomilolt':'томилолт','land':'газар','gazar':'газар',
+                   'tomilolt':'томилолт','land':'газар','gazar':'газар','газартай':'газар',
                    'employee':'ажилтан','contract':'гэрээ','geree':'гэрээ',
                    'regulation':'журам','regulations':'журам','policy':'журам',
                    'start':'эхлэх','starts':'эхлэх','effective':'мөрдөх',
@@ -435,7 +476,7 @@ class DocumentRAG:
                         if word.lower() not in QUERY_STOPWORDS
                         and word.lower() not in ENGLISH_FOLLOW_UP_STOPWORDS]
         query_tokens = Counter(_tokenise(' '.join(search_words)))
-        if not query_tokens:
+        if not query_tokens and mode != "semantic":
             return []
         query_words = {
             aliases.get(token, token)
@@ -449,9 +490,28 @@ class DocumentRAG:
         b = 0.75
         scored: list[tuple[float, DocumentChunk]] = []
 
-        for chunk in self.chunks:
-            if selected and chunk.document_id not in selected:
-                continue
+        candidates = [(i, c) for i, c in enumerate(self.chunks) if c.document_id in selected]
+        sides = _comparison_sides(question)
+        # A cover-page affiliation is not evidence about the university.
+        candidates = [(i, c) for i, c in candidates if not _AFFILIATION.fullmatch(c.text)]
+        if _UNIVERSITY.search(question) and not sides:
+            candidates = [(i, c) for i, c in candidates if _UNIVERSITY.search(c.text)]
+        if land_topic(question):
+            candidates = [(i, c) for i, c in candidates if _land_evidence(c.text)]
+        # Both rankers must respect a named comparison section. Apply the
+        # constraint before top-k so high-scoring neighbouring lists cannot leak.
+        if sides:
+            named = self.comparison_topics.intersection(search_words)
+            if named:
+                candidates = [(i, c) for i, c in candidates
+                              if named.intersection(WORD_PATTERN.findall(c.heading.split(' · ')[0].lower()))
+                              and sides.intersection(_comparison_sides(c.heading))]
+            else:
+                candidates = [(i, c) for i, c in candidates
+                              if not _comparison_sides(c.heading) or sides.intersection(_comparison_sides(c.heading))]
+
+        lexical_candidates = () if mode == "semantic" else candidates
+        for _, chunk in lexical_candidates:
             frequencies = Counter(chunk.tokens)
             chunk_words = {token for token in frequencies if not token.startswith("#")}
             # Mongolian inflections often share stems but not exact words.
@@ -483,19 +543,23 @@ class DocumentRAG:
                 scored.append((score, chunk))
 
         scored.sort(key=lambda item: item[0], reverse=True)
-        if self.semantic_vectors is not None:
+        if mode != "keyword" and self.semantic_vectors is not None:
             from semantic_search import encode
             query_vector = encode([question])[0]
-            semantic = sorted([(float(vector @ query_vector),chunk) for vector,chunk in zip(self.semantic_vectors,self.chunks)
-                               if chunk.document_id in selected],key=lambda pair:pair[0],reverse=True)
+            semantic = sorted([(float(self.semantic_vectors[i] @ query_vector), chunk)
+                               for i, chunk in candidates], key=lambda pair:pair[0], reverse=True)
             semantic = [(score,chunk) for score,chunk in semantic if score >= 0.45][:20]
-            fused = {}
-            for ranking in (scored[:20],semantic):
-                for rank,(_,chunk) in enumerate(ranking,1):
-                    fused[chunk] = fused.get(chunk,0) + 1/(60+rank)
-            scored = sorted([(score,chunk) for chunk,score in fused.items()],key=lambda pair:pair[0],reverse=True)
+            if mode == "semantic":
+                scored = semantic
+            else:
+                fused = {}
+                for ranking in (scored[:20], semantic):
+                    for rank, (_, chunk) in enumerate(ranking, 1):
+                        fused[chunk] = fused.get(chunk, 0) + 1/(60+rank)
+                scored = sorted([(score, chunk) for chunk, score in fused.items()], key=lambda pair: pair[0], reverse=True)
         # Rerank toward passages that cover more query terms, then deduplicate.
-        scored = [(score * (1 + sum(w in chunk.text.lower() for w in query_words)/max(len(query_words),1)),chunk) for score,chunk in scored]
+        if mode != "semantic":
+            scored = [(score * (1 + sum(w in chunk.search_text.lower() for w in query_words)/max(len(query_words),1)),chunk) for score,chunk in scored]
         scored.sort(key=lambda item:item[0],reverse=True)
         seen = set()
         scored = [(score,chunk) for score,chunk in scored if not (chunk.text in seen or seen.add(chunk.text))]
@@ -519,8 +583,10 @@ class DocumentRAG:
             top_items = []
 
         # A selected single document can still be summarised with a very general question.
-        if not top_items and len(selected) == 1 and self._is_summary_request(question):
-            fallback_chunks = [chunk for chunk in self.chunks if chunk.document_id in selected][:limit]
+        if (not top_items and mode == "hybrid" and not sides and len(selected) == 1
+                and self._is_summary_request(question) and not _UNIVERSITY.search(question)):
+            fallback_chunks = [chunk for chunk in self.chunks if chunk.document_id in selected
+                               and not _AFFILIATION.fullmatch(chunk.text)][:limit]
             top_items = [(0.01, chunk) for chunk in fallback_chunks]
 
         grouped: dict[tuple[int, str], dict] = {}
@@ -649,6 +715,8 @@ class DocumentRAG:
             # Previously twelve headings/paragraphs could consume every slot.
             units = []
             for page_label, section_text in self.document_sections.get(document_id, []):
+                if _AFFILIATION.fullmatch(section_text):
+                    continue
                 for piece in _split_text(section_text, max_chars=800, overlap=0):
                     if units and len(units[-1][1]) + len(piece) + 1 <= 800:
                         old_label, old_text = units[-1]
@@ -697,28 +765,32 @@ class DocumentRAG:
                 )
         return "\n".join(lines) if lines else "Сонгосон баримт байхгүй."
 
-    def _conversation_retrieval_question(
-        self,
-        question: str,
-        conversation_history: Sequence[dict] | None,
-    ) -> str:
-        """Added by Ochir: attach earlier user topics to ambiguous follow-up queries."""
+    def named_file(self, question, selected):
+        """Match a title/stem next to a file marker. Never widen an unselected reference."""
+        for quoted in re.finditer(r'[«“"]([^»”"]+)[»”"]', question):
+            title = quoted[1].strip().casefold()
+            if title in self.file_aliases:
+                scope = sorted(self.file_aliases[title].intersection(selected, self.document_ids))
+                return scope, (question[:quoted.start()] + ' ' + question[quoted.end():]).strip()
+        if not re.search(r'\b(?:файл|баримт)', question, re.I):
+            return None, question
+        for name in sorted(self.file_aliases, key=len, reverse=True):
+            match = re.search(r'(?<!\w)["«]?' + re.escape(name) +
+                              r'(?:\.docx)?["»]?\s+(?:файл|баримт)\w*\b', question, re.I)
+            if match:
+                scope = sorted(self.file_aliases[name].intersection(selected, self.document_ids))
+                return scope, (question[:match.start()] + ' ' + question[match.end():]).strip()
+        return None, question
+
+    def _conversation_retrieval_question(self, question, conversation_history):
+        """Use the nearest independent question only for genuine follow-ups."""
         if not _needs_conversation_context(question):
             return question
-
-        previous_questions: list[str] = []
         for item in reversed(conversation_history or []):
-            if item.get("role") == "user" and item.get("content"):
-                previous_questions.append(str(item["content"]))
-                if len(previous_questions) == 2:
-                    break
-
-        if not previous_questions:
-            return question
-
-        previous_questions.reverse()
-        previous_topic = "\n".join(previous_questions)
-        return f"{previous_topic}\n{question}"
+            previous = str(item.get('content', '')).strip()
+            if item.get('role') == 'user' and previous and not _needs_conversation_context(previous):
+                return previous
+        return question
 
     def answer(self, question, api_key="", model="gemini-2.5-flash",
                selected_document_ids=None, conversation_history=None, config=None,

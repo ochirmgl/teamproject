@@ -9,6 +9,9 @@ import urllib.error
 from database import open_database
 
 
+MAX_PROMPT_CHARS = 24_000
+
+
 class AIError(RuntimeError):
     pass
 
@@ -140,7 +143,7 @@ def invalidate_answer(config, prompt, user_id, path=None):
 
 
 def generate(config, prompt, user_id, path=None):
-    if len(prompt) > 24000:
+    if len(prompt) > MAX_PROMPT_CHARS:
         raise AIError('Асуулт болон эх сурвалжийн хэмжээ хэтэрсэн байна.')
     if config.provider in ('gemini', 'groq') and (not config.free_tier_confirmed or not config.api_key):
         raise AIError('Үнэгүй AI үйлчилгээ болон түлхүүрийг эхлээд тохируулна уу.')
